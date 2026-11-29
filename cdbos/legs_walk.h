@@ -147,7 +147,7 @@ void legsSetJoint(int ch, float deg) {                      // one joint, for te
 static void spStartMove(float x, float turn, float deg, uint32_t ms) {
   if (!pcaFound) return;
   spLastCmd = millis();
-  if (spResting) return;
+  if (spResting || batCrit) return;                         // v19: not with an empty battery
   spMoveX = x; spTurnDir = turn; spTurnDeg = deg;
   spMoveUntil = ms ? millis() + ms : 0;
   spStoodUp = true;
@@ -286,6 +286,7 @@ String legsCmd(String line) {
   if (!pcaFound) return "no legs found (needs the PCA9685 on SDA 17 / SCL 18)";
   bool moves = cmd == "stand" || cmd == "center" || cmd == "walk" || cmd == "forward" || cmd == "back" ||
                cmd == "left" || cmd == "right" || cmd == "veerleft" || cmd == "veerright";
+  if (batCrit && moves) return "battery almost empty: charge me first";
   if (spResting && moves) return "resting to cool down: heat " + String((int)(spHeat * 100 / SP_HEAT_MAX)) + "%, can move again at 35%";
   if (cmd == "center") { spWalkReq = false; spMoveUntil = 0; float p[12] = {0}; spHoldPose(p, 90); spSitting = false; spLastCmd = millis(); return "center (all servos at 90 + trim)"; }
   if (cmd == "show") {
@@ -372,6 +373,7 @@ bool legsCommand(const String& l, String& reply, Mood& m) {
   if (!(walk || back || run || slow || tl || tr || ta || stopw || stand || sit)) return false;
   if (!pcaFound) { reply = "I can't find my legs yet."; m = CONFUSED; return true; }
   if (spResting && !(stopw || sit)) { reply = "My legs are tired, let me rest a minute."; m = SLEEPY; return true; }
+  if (batCrit && !(stopw || sit)) { reply = "My battery is almost empty. Please charge me first."; m = SLEEPY; return true; }
   if (walk) { spStartMove(1, 0, 0, l == "come here" ? 6000 : 0); reply = "Here I go!"; m = HAPPY; }
   else if (back) { spStartMove(-1, 0, 0, 0); reply = "Backing up!"; m = SURPRISED; }
   else if (run) { spStop(); spGait = 1; spCycle = 1.0f; spSplay = 25; spStep = 70; spStartMove(1, 0, 0, 0); reply = "Spider sprint!"; m = STARS; }
