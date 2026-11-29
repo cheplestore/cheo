@@ -45,7 +45,7 @@
 // =====================================================================
 //  SETTINGS
 // =====================================================================
-#define FW_VERSION 17                      // bump this every GitHub release
+#define FW_VERSION 18                      // bump this every GitHub release
 #define OS_NAME "CDBos"
 #if __has_include("build_num.h")
 #include "build_num.h"                     // GitHub writes this when it builds the firmware
@@ -74,8 +74,8 @@ const char* SETUP_HOTSPOT_SSID = "";
 const char* SETUP_HOTSPOT_PASS = "";
 const char* SETUP_GROQ_KEY     = "";
 // ---------------------------------------------------------------------
-const char* SETUP_AP_NAME = "Cheo-Setup";  // his own Wi-Fi when he can't find a known one
-const char* SETUP_AP_PASS = "";            // "" = no password (needs 8+ characters if you set one)
+const char* SETUP_AP_NAME = "Cheo";        // v18: his OWN Wi-Fi, always on (join it from your phone/Mac -> http://192.168.4.1)
+const char* SETUP_AP_PASS = "cheo1234";    // default password (8+ characters). Change it on the Settings page (saved on Cheo, not here)
 
 const char* GROQ_MODEL   = "openai/gpt-oss-20b";
 const char* SEARCH_MODEL = "openai/gpt-oss-20b";
@@ -135,6 +135,7 @@ const uint32_t HOLD_TIME = 20000, TRANS_MS = 520;
 #define HAS_MIC  1
 #define SCREEN_ROTATION 1
 #define HAS_ARMS 1       // v16: arm servos: PCA9685 (SDA 17, SCL 18) channels 10/11, or straight to pins 40/41
+#define BODY_SPIDER 1    // v18: Cheo is a 4-legged spider: PCA9685 ch 0-11 = legs (legs_walk.h), no arms or neck
 #define I2C_SDA  17
 #define I2C_SCL  18
 #define ARM_L_PIN 40
@@ -144,6 +145,7 @@ const uint32_t HOLD_TIME = 20000, TRANS_MS = 520;
 #define SCREEN_ROTATION 3   // C6 Cheo's screen is mounted the other way
 #define HAS_MIC  0
 #define HAS_ARMS 0
+#define BODY_SPIDER 0
 #define TFT_SCLK 6
 #define TFT_MOSI 7
 #define TFT_CS   18
@@ -282,6 +284,7 @@ WifiNet nets[MAX_NETS];
 int netCount = 0;
 String hsSsid, hsPass, groqKey;
 bool apMode = false;
+String apName, apPass;                     // v18: his own Wi-Fi (name/password saved in prefs)
 uint32_t apRetryAt = 0, lastWebHit = 0, restartAt = 0;
 String setupMsg = "";
 bool wifiWasUp = false;
@@ -428,6 +431,7 @@ void stopStudy(bool talk = true);
 bool connectWiFi(bool full);
 void onWifiConnected();
 void startSetupAP();
+void ownApStart();
 bool otaCheck(bool announce);
 bool isNight();
 void chepleEvent(const char* type, const String& text);
@@ -470,6 +474,15 @@ void legsSetOn(bool on);
 void legsSetJoint(int j, float deg);
 bool legsAvailable();
 bool legsCommand(const String& l, String& reply, Mood& m);
+String legsCmd(String line);
+void legsWalkTag(String v);
+#if BODY_SPIDER
+#define ARMS_PROMPT ""
+#define WALK_PROMPT "You are a little 4-legged spider robot (no arms, no neck). [walk: forward|back|left|right|around|fast|slow|stop] walk, turn about 90 degrees (left/right) or 180 (around), run fast, or stop. [sit] [stand]. Only move your legs if the user asks you to.\n"
+#else
+#define ARMS_PROMPT "[wave] [cheer] [hug] [point] [shrug] move your arms. [shake] shake your head no. [look: left|right|around] turn your head.\n"
+#define WALK_PROMPT "[walk: forward|back|stop] [sit] [stand] move your legs (only if the user asks you to walk, sit or stand).\n"
+#endif
 
 // =====================================================================
 //  SMALL HELPERS
@@ -1688,7 +1701,7 @@ String processReply(String r, Mood& outMood, bool& learned) {
   if (takeTag(r, "sing", v)) wantSong = findSong(v);
   if (takeFlag(r, "sing")) wantSong = 4;
   if (takeFlag(r, "dance")) wantDance = true;
-  if (takeTag(r, "walk", v)) { v.toLowerCase(); legsWalk(v.indexOf("back") >= 0 ? -1 : v.indexOf("stop") >= 0 ? 0 : 1); }
+  if (takeTag(r, "walk", v)) legsWalkTag(v);
   if (takeFlag(r, "sit")) legsSit();
   if (takeFlag(r, "stand")) legsStand();
   if (takeFlag(r, "update")) otaRequested = true;
@@ -1759,8 +1772,8 @@ String buildSys() {
     "[rps: rock|paper|scissors] when the user throws in rock paper scissors. [win] when the user gets your trivia question, riddle or chat game right.\n"
     "[countdown: YYYY-MM-DD | label] add a days-until countdown, [countdown: delete label] remove one. "
     "[eyes: blue|green|pink|orange|purple|white|red|rainbow] eye color. [night: on|off] night mode. [briefing] give the daily briefing (weather, schedule, news).\n"
-    "[wave] [cheer] [hug] [point] [shrug] move your arms. [shake] shake your head no. [look: left|right|around] turn your head.\n"
-    "[walk: forward|back|stop] [sit] [stand] move your legs (only if the user asks you to walk, sit or stand).\n"
+    ARMS_PROMPT
+    WALK_PROMPT
     "You can play trivia, riddles, would you rather and 20 questions right in the chat.\n"
     "If the question needs live or current info (news, scores, prices, recent events), reply ONLY with [search: short query].\n";
   s += "\nRight now: ";
@@ -2423,6 +2436,9 @@ float armServoDeg(int side, float a) {     // a: 0 = hanging down, 90 = straight
   return d + (side == 0 ? armTrimL : armTrimR);
 }
 void armsLoop() {
+#if BODY_SPIDER
+  return;                                  // spider: channels 10/11 are leg servos now
+#endif
   static uint32_t last = 0, stillSince = 0;
   static float cur[2] = { 0, 0 }, sent[2] = { -99, -99 };
   static bool limp = false;
@@ -3015,7 +3031,9 @@ void drawSetupFace() {
   canvas.setCursor(6, 32);  canvas.print("I don't know this Wi-Fi.");
   canvas.setCursor(6, 48);  canvas.print("1. On your phone join:");
   canvas.setTextColor(C_SUN);
-  canvas.setCursor(18, 60); canvas.print(SETUP_AP_NAME);
+  String apLine = apName;
+  if (apPass.length() >= 8) apLine += "  pw " + apPass;
+  canvas.setCursor(18, 60); canvas.print(apLine);
   canvas.setTextColor(C_WHITE);
   canvas.setCursor(6, 76);  canvas.print("2. Open in Safari:");
   canvas.setTextColor(C_SUN);
@@ -3820,7 +3838,7 @@ void updateAnimation() {
   if (screen == SCR_UPDATE) return;
   if (alertShowing) { if (screen != SCR_ALERT) goScreen(SCR_ALERT); return; }
   if (callActive) { if (screen != SCR_CALL) goScreen(SCR_CALL); return; }
-  if (apMode && WiFi.status() != WL_CONNECTED) { if (screen != SCR_SETUP && !talkActive()) goScreen(SCR_SETUP); return; }
+  if (apMode && WiFi.status() != WL_CONNECTED && netCount == 0 && hsSsid.length() == 0) { if (screen != SCR_SETUP && !talkActive()) goScreen(SCR_SETUP); return; }
   if (now < holdUntil) return;
   if (game != G_NONE) { if (screen != SCR_GAME) goScreen(SCR_GAME); return; }
   if (talkActive() || thinking || dancing) { if (screen != SCR_EYES) goScreen(SCR_EYES); screenSince = now; idleLife(); return; }
@@ -3864,7 +3882,7 @@ bool tryConnect(const String& ssid, const String& pass, uint32_t ms) {
 // full = also try networks that didn't show up in the scan (the iPhone hotspot hides sometimes)
 bool connectWiFi(bool full) {
   if (netCount == 0 && hsSsid.length() == 0) { setupMsg = "No Wi-Fi saved yet"; return false; }
-  WiFi.mode(apMode ? WIFI_AP_STA : WIFI_STA);
+  WiFi.mode(WIFI_AP_STA);                               // v18: his own Wi-Fi stays on while he looks
   if (!apMode) drawStatusFace("Looking for Wi-Fi...");
   int n = WiFi.scanNetworks();
   int order[MAX_NETS], rssi[MAX_NETS], cnt = 0;
@@ -3897,10 +3915,8 @@ bool connectWiFi(bool full) {
 
 void onWifiConnected() {
   Serial.printf("Connected to: %s / %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
-  if (apMode) {
+  if (apMode) {                              // v18: keep his own Wi-Fi on, just stop the sign-in redirect
     dns.stop();
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
     apMode = false;
     goScreen(SCR_EYES);
   }
@@ -3917,17 +3933,21 @@ void onWifiConnected() {
   setupMsg = "";
 }
 
-void startSetupAP() {
-  apMode = true;
+// v18: Cheo's own Wi-Fi, always on, so a phone or Mac can join him directly (even with no home Wi-Fi)
+void ownApStart() {
   WiFi.mode(WIFI_AP_STA);
-  if (strlen(SETUP_AP_PASS) >= 8) WiFi.softAP(SETUP_AP_NAME, SETUP_AP_PASS);
-  else WiFi.softAP(SETUP_AP_NAME);
+  if (apPass.length() >= 8) WiFi.softAP(apName.c_str(), apPass.c_str());
+  else WiFi.softAP(apName.c_str());
   delay(100);
+  Serial.printf("Cheo's own Wi-Fi: '%s' -> http://%s\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
+}
+
+void startSetupAP() {                        // no known Wi-Fi: his own Wi-Fi also becomes a sign-in page
+  apMode = true;
+  if (!(WiFi.getMode() & WIFI_MODE_AP)) ownApStart();
   dns.start(53, "*", WiFi.softAPIP());
   apRetryAt = millis() + 180000;
-  Serial.printf("Setup Wi-Fi '%s' at %s\n", SETUP_AP_NAME, WiFi.softAPIP().toString().c_str());
-  goScreen(SCR_SETUP);
-  sound(22);
+  if (netCount == 0 && hsSsid.length() == 0) { goScreen(SCR_SETUP); sound(22); }
 }
 
 void wifiLoop() {
@@ -3936,7 +3956,7 @@ void wifiLoop() {
   if (apMode) {
     dns.processNextRequest();
     // every 3 min, if nobody is using the setup page, look for known Wi-Fi again
-    if (now > apRetryAt && now - lastWebHit > 60000) {
+    if (now > apRetryAt && now - lastWebHit > 60000 && WiFi.softAPgetStationNum() == 0) {   // never scan while a phone is on his Wi-Fi (it would drop)
       apRetryAt = now + 180000;
       if (connectWiFi(false)) onWifiConnected();
     }
@@ -3948,7 +3968,7 @@ void wifiLoop() {
   }
   if (wifiWasUp && wifiLostAt == 0) { wifiLostAt = now; Serial.println("Wi-Fi lost"); }
   // auto-reconnect handles short drops; after 30 s, scan for any saved network (e.g. you moved him)
-  if (wifiLostAt && now - wifiLostAt > 30000 && now - lastWifiTry > 60000 && !talkActive()) {
+  if (wifiLostAt && now - wifiLostAt > 30000 && now - lastWifiTry > 60000 && !talkActive() && WiFi.softAPgetStationNum() == 0) {
     lastWifiTry = now;
     if (connectWiFi(false)) onWifiConnected();
     else if (now - wifiLostAt > 300000) startSetupAP();      // lost for 5 min: open Cheo-Setup
@@ -4028,76 +4048,142 @@ bool otaCheck(bool announce) {
 // =====================================================================
 const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Cheo</title>
-<style>body{font-family:-apple-system,sans-serif;background:#0b1020;color:#dfe8ff;margin:0 auto;padding:14px;max-width:520px}
-h1{margin:4px 0 2px;color:#3cf}.c{background:#151c33;border-radius:14px;padding:12px;margin:10px 0}
-button{background:#1d2a4a;color:#cff;border:0;border-radius:10px;padding:8px 11px;margin:3px;font-size:15px}
-button.b{background:#08c;color:#fff}input,select{background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;padding:8px;font-size:16px}
-#q{width:68%}#r{min-height:24px;margin-top:8px}small{color:#89a}a{color:#3cf}
-.row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #223}
-.bar{height:9px;background:#223;border-radius:5px;overflow:hidden;margin:2px 0 7px}.bar i{display:block;height:100%}</style></head><body>
-<h1>Cheo <small style="font-size:14px">CDBos</small></h1><small id=net>...</small>
+<style>
+*{box-sizing:border-box}body{font-family:-apple-system,system-ui,sans-serif;background:#0b1020;color:#dfe8ff;margin:0 auto;max-width:560px;padding:0 12px 40px}
+header{position:sticky;top:0;background:#0b1020;padding:10px 0 6px;z-index:5}
+h1{margin:0;color:#3cf;font-size:24px}h1 small{font-size:13px;color:#89a;font-weight:normal}
+#net{font-size:12px;color:#89a;margin:2px 0 8px}
+nav{display:flex;gap:4px}nav button{flex:1;margin:0;padding:9px 0;font-size:14px;background:#151c33;color:#9ab}nav button.on{background:#08c;color:#fff}
+.c{background:#151c33;border-radius:14px;padding:12px;margin:10px 0}.c b.t{display:block;margin-bottom:6px;font-size:16px}
+button{background:#1d2a4a;color:#cff;border:0;border-radius:10px;padding:9px 12px;margin:3px 2px;font-size:15px}
+button.b{background:#08c;color:#fff}button.r{background:#a33;color:#fff}button.sel{outline:2px solid #3cf}
+input,select{background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;padding:8px;font-size:16px}
+small{color:#89a}a{color:#3cf}
+.row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid #223;gap:6px}
+.bar{height:9px;background:#223;border-radius:5px;overflow:hidden;margin:3px 0 8px}.bar i{display:block;height:100%}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}.pad button{height:56px;font-size:22px;margin:0}
+.seg{display:flex;align-items:center;flex-wrap:wrap;margin:4px 0}.seg span{width:64px;font-size:14px;color:#9ab}.seg button{padding:7px 10px;font-size:14px}
+.tr{display:grid;grid-template-columns:52px auto 44px auto auto auto;align-items:center;gap:2px;font-size:14px}.tr button{padding:6px 8px;margin:1px;font-size:13px}
+#chat{white-space:pre-wrap;min-height:22px;margin-top:8px}.tab{display:none}.tab.on{display:block}
+</style></head><body>
+<header><h1>Cheo <small id=ver>CDBos</small></h1><div id=net>connecting...</div>
+<nav><button data-t=home>Home</button><button data-t=move>Move</button><button data-t=fun>Fun</button><button data-t=day>My day</button><button data-t=set>Settings</button></nav></header>
+
 <div class=c id=callc style="display:none;background:#123d2a"><b>&#128222; Incoming call</b><br><button class=b onclick="g('/call?a=0')">Answer</button><button onclick="g('/call?a=1')">Decline</button></div>
-<div class=c><input id=q placeholder="Talk to Cheo..." onkeydown="if(event.key=='Enter')ask()"><button class=b onclick=ask()>Send</button>
-<button id=mic class=b style="touch-action:none;-webkit-user-select:none;user-select:none" oncontextmenu="return false" onpointerdown="micOn()" onpointerup="micOff()" onpointerleave="micOff()">&#127908; Hold to talk</button>
-<div id=r></div><small id=err style="color:#f88"></small></div>
-<div class=c><b>"Hey Cheo"</b> <small id=wk></small><br><label><input type=checkbox id=wo onchange="g('/wake?on='+(this.checked?1:0))"> Listen for "Hey Cheo"</label><br>
-<a href=/train>Teach him "Hey Cheo"</a> <small>(record your voice, about 15 minutes)</small></div>
-<div class=c><b>Pet</b> <small id=lv></small><div id=pet></div>
-<button onclick="pa('feed&f=cheese')">&#129472; Cheese</button><button onclick="pa('feed&f=cookie')">&#127850;</button><button onclick="pa('feed&f=pizza')">&#127829;</button><button onclick="pa('feed&f=apple')">&#127822;</button><button onclick="pa('feed&f=cake')">&#127856;</button><button onclick="pa('feed&f=battery')">&#128267;</button><br>
+
+<section class=tab id=t-home>
+<div class=c><b class=t>Talk to Cheo</b>
+<div style="display:flex;gap:6px"><input id=q style="flex:1" placeholder="Say something..." onkeydown="if(event.key=='Enter')ask()"><button class=b onclick=ask()>Send</button></div>
+<button id=mic class=b style="width:100%;margin:8px 0 0;padding:14px;touch-action:none;-webkit-user-select:none;user-select:none" oncontextmenu="return false" onpointerdown="micOn()" onpointerup="micOff()" onpointerleave="micOff()">&#127908; Hold to talk</button>
+<div id=chat></div><small id=err style="color:#f88"></small></div>
+<div class=c><b class=t>Quick</b>
+<button onclick="L('walk')">&#128375; Walk</button><button onclick="L('stop')">&#9632; Stop</button><button onclick="L('sit')">Sit</button><button onclick="L('stand')">Stand</button>
+<button onclick="g('/dance')">Dance</button><button onclick="g('/party')">Party &#127881;</button><button onclick="g('/brief')">Briefing</button></div>
+<div class=c><b class=t>"Hey Cheo"</b><small id=wk></small><br><label><input type=checkbox id=wo onchange="g('/wake?on='+(this.checked?1:0))"> Listen for "Hey Cheo"</label><br>
+<a href=/train>Teach him your voice</a> <small>(about 15 minutes)</small></div>
+</section>
+
+<section class=tab id=t-move>
+<div class=c><b class=t>Drive</b><small id=lst>-</small>
+<div class=pad><button onclick="L('veerleft')">&#8598;</button><button class=b onclick="L('forward')">&#9650;</button><button onclick="L('veerright')">&#8599;</button>
+<button onclick="L('left')">&#10226;</button><button class=r onclick="L('stop')">&#9632;</button><button onclick="L('right')">&#10227;</button>
+<span></span><button onclick="L('back')">&#9660;</button><span></span></div>
+<button onclick="L('stand')">Stand</button><button onclick="L('sit')">Sit</button><button class=r onclick="L('off')">Limp</button><button onclick="L('center')">Center</button>
+<div>Heat <b id=hv>0%</b> <small id=hm></small><div class=bar><i id=hb style="width:0%;background:#3c8"></i></div></div>
+<small id=llog></small></div>
+<div class=c><b class=t>How he walks</b>
+<div class=seg><span>Gait</span><button data-k=gait data-v=creep onclick="L('gait creep')">creep (steady)</button><button data-k=gait data-v=trot onclick="L('gait trot')">trot (fast)</button></div>
+<div class=seg><span>Stance</span><button data-k=stance data-v=normal onclick="L('stance normal')">normal</button><button data-k=stance data-v=spider onclick="L('stance spider')">spider (long steps)</button></div>
+<div class=seg><span>Speed</span><button onclick="L('speed slow')">slow</button><button onclick="L('speed normal')">normal</button><button onclick="L('speed fast')">fast</button><button onclick="L('speed turbo')">turbo</button></div>
+<div class=seg><span>Step</span><button onclick="L('step 40')">40</button><button onclick="L('step 48')">48</button><button onclick="L('step 55')">55</button><button onclick="L('step 70')">70*</button><button onclick="L('step 80')">80*</button></div>
+<div class=seg><span>Turns</span><button onclick="L('turnsize small')">small</button><button onclick="L('turnsize medium')">medium</button><button onclick="L('turnsize big')">big</button></div>
+<small>* only in spider stance. Turbo only in trot. Or just ask him: "walk", "turn left", "turn around", "run", "sit down".</small></div>
+<div class=c><details><summary><b>Trims</b> <small>(saved right away)</small></summary>
+<p><small>Test: coxa should go <b>forward</b>, femur <b>up</b>, tibia <b>in</b>. Wrong way? press Flip.</small></p><div id=trims></div></details></div>
+</section>
+
+<section class=tab id=t-fun>
+<div class=c><b class=t>Pet</b><small id=lv></small><div id=pet></div>
+<button onclick="pa('feed&f=cheese')">&#129472;</button><button onclick="pa('feed&f=cookie')">&#127850;</button><button onclick="pa('feed&f=pizza')">&#127829;</button><button onclick="pa('feed&f=apple')">&#127822;</button><button onclick="pa('feed&f=cake')">&#127856;</button><button onclick="pa('feed&f=battery')">&#128267;</button><br>
 <button onclick="pa('pet')">Pet him</button><button id=pt onclick="pa('toggle')">Pet mode</button></div>
-<div class=c><b>Games</b><br><button onclick="g('/game?g=guess')">Guess my number</button><button onclick="say('Quiz me with a trivia question')">Trivia</button><button onclick="say('Tell me a riddle')">Riddle</button><br>
+<div class=c><b class=t>Games</b><button onclick="g('/game?g=guess')">Guess my number</button><button onclick="say('Quiz me with a trivia question')">Trivia</button><button onclick="say('Tell me a riddle')">Riddle</button><br>
 Rock paper scissors <button onclick="g('/game?rps=0')">&#9994;</button><button onclick="g('/game?rps=1')">&#9995;</button><button onclick="g('/game?rps=2')">&#9996;&#65039;</button><br>
 <button onclick="g('/game?g=react')">Reaction test</button><button class=b onclick="g('/game?tap=1')">TAP!</button> <small id=best></small><br>
-<button onclick="g('/game?g=stop')">Stop game</button><br><small>Guess my number: type numbers in the chat box. Reaction test: wait for green, then press his button (or TAP).</small></div>
-<div class=c><b>Faces</b><br><span id=moods></span></div>
-<div class=c><b>Legs</b> <small>(try these with him held in the air)</small><br>
-<button onclick="g('/legs?do=stand')">Stand</button><button onclick="g('/legs?do=crouch')">Crouch</button><button onclick="g('/legs?do=sit')">Sit</button><br>
-<button class=b onclick="g('/legs?do=walk')">Walk</button><button onclick="g('/legs?do=back')">Back</button><button onclick="g('/legs?do=stop')">Stop</button><br>
-<button onclick="g('/legs?do=center')">Center (for horns)</button><button onclick="g('/legs?do=on')">Hold</button><button onclick="if(confirm('Release the legs? They will go limp.'))g('/legs?do=off')">Limp</button><br>
-<small>Test one joint:</small><br><select id=lj><option value=0>L hip roll</option><option value=1>L hip pitch</option><option value=2>L knee</option><option value=3>L ankle pitch</option><option value=4>L ankle roll</option>
-<option value=5>R hip roll</option><option value=6>R hip pitch</option><option value=7>R knee</option><option value=8>R ankle pitch</option><option value=9>R ankle roll</option></select>
-<input type=range id=ld min=-80 max=115 value=0 style="width:45%" oninput="ldv.textContent=this.value" onchange="g('/legs?j='+lj.value+'&deg='+ld.value)"> <b id=ldv>0</b>&deg;<br><br><small>Make it straight (tap until the joint looks right, it saves by itself):</small><br>
-<button onclick="tr(-15)">&minus;15</button><button onclick="tr(-5)">&minus;5</button><button onclick="tr(-1)">&minus;1</button><button onclick="tr(1)">+1</button><button onclick="tr(5)">+5</button><button onclick="tr(15)">+15</button>
-<br><small id=lt></small><br><button onclick="if(confirm('Forget all saved trims?'))g('/legs?do=trimreset')">Reset trims</button>
-<script>var tr=(d)=>{g('/legs?trim='+lj.value+'&d='+d).then(t=>lt.textContent=t)}</script></div>
-<div class=c><b>Screen</b><br><button onclick="g('/show?s=eyes')">Eyes</button><button onclick="g('/show?s=clock')">Clock</button><button onclick="g('/show?s=weather')">Weather</button><button onclick="g('/show?s=pet')">Pet</button><button onclick="g('/show?s=count')">Countdowns</button>
-<br>Volume <input type=range id=vol min=0 max=100 onchange="g('/vol?v='+this.value)"></div>
-<div class=c><b>Look</b><br>Eye color <select id=eye onchange="g('/eyes?c='+this.value)"></select><br>
-<label><input type=checkbox id=nt onchange="g('/night?on='+(this.checked?1:0))"> Night mode (dim red eyes + quiet, 10 PM - 7 AM)</label></div>
-<div class=c><b>Songs &amp; dancing</b><br><select id=song><option value=twinkle>Twinkle Twinkle</option><option value=ode>Ode to Joy</option>
+<button onclick="g('/game?g=stop')">Stop game</button><br><small>Guess my number: type numbers on the Home tab. Reaction test: wait for green, then TAP.</small></div>
+<div class=c><b class=t>Songs &amp; dancing</b><select id=song><option value=twinkle>Twinkle Twinkle</option><option value=ode>Ode to Joy</option>
 <option value=birthday>Happy Birthday</option><option value=jingle>Jingle Bells</option><option value=row>Row Your Boat</option><option value=mary>Mary Had a Little Lamb</option>
 <option value=saints>When the Saints</option><option value=elise>Fur Elise</option><option value=theme>Cheo's Theme</option></select>
-<button onclick="g('/sing?s='+song.value)">Sing</button><button onclick="g('/dance')">Dance</button><button onclick="g('/party')">Party &#127881;</button><button onclick="g('/stopfun')">Stop</button></div>
-<div class=c><b>Briefing</b><br><button onclick="g('/brief')">Play my briefing</button><br><small>Weather, rain, today's reminders, countdowns and news. He also does it when a morning alarm goes off.</small></div>
-<div class=c><b>Countdowns</b><div id=cds></div><input id=cdd type=date> <input id=cdl placeholder="What for?" style="width:40%"> <button onclick=addcd()>Add</button></div>
-<div class=c><b>Study mode</b><br>Focus <input id=sf type=number value=25 style="width:54px"> Break <input id=sb type=number value=5 style="width:54px"> min<br>
+<button onclick="g('/sing?s='+song.value)">Sing</button><br><button onclick="g('/dance')">Dance</button><button onclick="g('/party')">Party &#127881;</button><button onclick="g('/stopfun')">Stop</button></div>
+<div class=c><b class=t>Faces</b><span id=moods></span></div>
+<div class=c><b class=t>Screen</b><button onclick="g('/show?s=eyes')">Eyes</button><button onclick="g('/show?s=clock')">Clock</button><button onclick="g('/show?s=weather')">Weather</button><button onclick="g('/show?s=pet')">Pet</button><button onclick="g('/show?s=count')">Countdowns</button></div>
+</section>
+
+<section class=tab id=t-day>
+<div class=c><b class=t>Timers &amp; reminders</b>Timer <input id=tm type=number value=5 style="width:64px"> min <button class=b onclick="g('/timer?m='+tm.value).then(load)">Start</button><button onclick="g('/dismiss')">Stop ringing</button>
+<div id=rems></div><small>Or ask: "set a timer for 10 minutes", "wake me up at 7 every day", "remind me tomorrow at 4 to call Grandma".</small></div>
+<div class=c><b class=t>Study mode</b>Focus <input id=sf type=number value=25 style="width:60px"> Break <input id=sb type=number value=5 style="width:60px"> min<br>
 <button class=b onclick="g('/study?f='+sf.value+'&b='+sb.value)">Start</button><button onclick="g('/study?stop=1')">Stop</button></div>
-<div class=c><b>Timers &amp; reminders</b><br>Quick timer <input id=tm type=number value=5 style="width:54px"> min <button onclick="g('/timer?m='+tm.value).then(load)">Start</button>
-<button onclick="g('/dismiss')">Stop ringing</button><div id=rems></div><small>Or just ask: "set a timer for 10 minutes", "wake me up at 7 every day", "remind me tomorrow at 4 to call Grandma".</small></div>
-<div class=c><b>Memory</b><div id=mem></div><button onclick="if(confirm('Make Cheo forget everything?'))g('/forget').then(load)">Forget all</button></div>
-<div class=c><button onclick="g('/update').then(()=>alert('Cheo is checking GitHub for updates'))">Check for updates</button> <a href=/settings>Wi-Fi &amp; settings</a></div>
+<div class=c><b class=t>Countdowns</b><div id=cds></div><input id=cdd type=date> <input id=cdl placeholder="What for?" style="width:42%"> <button onclick=addcd()>Add</button></div>
+<div class=c><b class=t>Briefing</b><button onclick="g('/brief')">Play my briefing</button><br><small>Weather, rain, today's reminders, countdowns and news. He also does it when a morning alarm goes off.</small></div>
+<div class=c><b class=t>What Cheo remembers</b><div id=mem></div><button onclick="if(confirm('Make Cheo forget everything?'))g('/forget').then(load)">Forget all</button></div>
+</section>
+
+<section class=tab id=t-set>
+<div class=c><b class=t>Sound &amp; look</b>
+<div class=row><span>Volume</span><input type=range id=vol min=0 max=100 style="width:55%" onchange="g('/vol?v='+this.value)"></div>
+<div class=row><span>Eye color</span><select id=eye onchange="g('/eyes?c='+this.value)"></select></div>
+<div class=row><span>Night mode <small>(dim + quiet, 10 PM - 7 AM)</small></span><input type=checkbox id=nt onchange="g('/night?on='+(this.checked?1:0))"></div>
+<div class=row><span>Flip screen</span><input type=checkbox id=sfl onchange="fetch('/motion?sflip='+(this.checked?1:0))"></div>
+<div class=row><span>Little idle moves</span><input type=checkbox id=idl onchange="fetch('/motion?idle='+(this.checked?1:0))"></div></div>
+<div class=c><b class=t>Wi-Fi</b><small id=wifiinfo></small><br><a href=/settings>Wi-Fi networks, his own Wi-Fi, keys &amp; backup &rarr;</a></div>
+<div class=c><button onclick="g('/update').then(()=>alert('Cheo is checking GitHub for updates'))">Check for updates</button><button onclick="if(confirm('Restart Cheo?'))g('/reboot')">Restart</button></div>
+</section>
+
 <script>
 const M=['normal','happy','sad','angry','surprised','sleepy','love','thinking','wink','dizzy','cry','cool','stars','confused'];
 const E=['blue','green','pink','orange','purple','white','red','rainbow'];
+const LN=['FL front-left','FR front-right','RL rear-left','RR rear-right'],JN=['coxa','femur','tibia'];
 var g=(u)=>{return fetch(u).then(r=>r.text())}
 var esc=(s)=>{return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 var bar=(n,v)=>{return '<small>'+n+' '+Math.round(v)+'%</small><div class=bar><i style="width:'+v+'%;background:'+(v>50?'#3c8':v>20?'#fc3':'#f55')+'"></i></div>'}
 moods.innerHTML=M.map((m,i)=>`<button onclick="g('/mood?m=${i}')">${m}</button>`).join('');
 eye.innerHTML=E.map((e,i)=>`<option value=${i}>${e}</option>`).join('');
-let waiting=0;
-var ask=()=>{let v=q.value.trim();if(!v)return;q.value='';r.textContent='...';err.textContent='';g('/ask?q='+encodeURIComponent(v));waiting=1}
-var say=(t)=>{q.value=t;ask()}
-let micDown=0;
+// tabs
+var tab='home';
+var show=(t)=>{tab=t;document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.id=='t-'+t));document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t==t));history.replaceState(null,'','#'+t);if(t=='move')lstate()}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>show(b.dataset.t));
+show((location.hash||'#home').slice(1).replace('spider','move')||'home');
+// talking
+let waiting=0,micDown=0;
+var ask=()=>{let v=q.value.trim();if(!v)return;q.value='';chat.textContent='...';err.textContent='';g('/ask?q='+encodeURIComponent(v));waiting=1}
+var say=(t)=>{show('home');q.value=t;ask()}
 var micOn=()=>{micDown=1;mic.textContent='Listening... let go when done';g('/mic?on=1')}
-var micOff=()=>{if(!micDown)return;micDown=0;mic.textContent='\u{1F3A4} Hold to talk';g('/mic?on=0');r.textContent='...';err.textContent='';waiting=1}
+var micOff=()=>{if(!micDown)return;micDown=0;mic.textContent='\u{1F3A4} Hold to talk';g('/mic?on=0');chat.textContent='...';err.textContent='';waiting=1}
+setInterval(()=>{if(waiting)fetch('/last').then(x=>x.json()).then(j=>{if(!j.busy&&!j.listening){chat.textContent=(j.heard?'You: '+j.heard+'\n':'')+'Cheo: '+j.reply;err.textContent=j.err;waiting=0}})},700);
+// legs
+var T=[];
+var L=(c)=>{return g('/legs?c='+encodeURIComponent(c)).then(t=>{llog.textContent=t;lstate();return t})}
+var lstate=()=>{fetch('/legs?c=state').then(x=>x.json()).then(s=>{T=s.trim;
+lst.textContent=s.mode+' · '+s.gait+' · '+s.stance+' stance · step '+s.step+' mm';
+hv.textContent=s.heat+'%';hb.style.width=s.heat+'%';hb.style.background=s.heat>80?'#f55':s.heat>50?'#fc3':'#3c8';hm.textContent=s.resting?'resting - cooling down':'';
+document.querySelectorAll('[data-k]').forEach(b=>b.classList.toggle('sel',s[b.dataset.k]==b.dataset.v));
+if(!trims.dataset.drawn)drawTrims();else T.forEach((v,i)=>{let e=document.getElementById('tv'+i);if(e)e.textContent=v.toFixed(1)})}).catch(()=>{lst.textContent='no legs found'})}
+var drawTrims=()=>{let h='';for(let l=0;l<4;l++){h+='<div style="margin:8px 0 2px"><b>'+LN[l]+'</b></div>';for(let j=0;j<3;j++){let i=l*3+j;
+h+=`<div class=tr><span>${JN[j]}</span><span><button onclick="nud(${i},-1)">-1</button><button onclick="nud(${i},-.5)">-.5</button></span><b id=tv${i} style="text-align:center">${T[i].toFixed(1)}</b><span><button onclick="nud(${i},.5)">+.5</button><button onclick="nud(${i},1)">+1</button></span><button onclick="L('test ${i}')">Test</button><button onclick="L('dir ${i}')">Flip</button></div>`}}
+trims.innerHTML=h;trims.dataset.drawn=1}
+var nud=(i,d)=>{T[i]=Math.round((T[i]+d)*10)/10;document.getElementById('tv'+i).textContent=T[i].toFixed(1);L('trim '+i+' '+T[i])}
+setInterval(()=>{if(tab=='move')lstate()},1500);
+// the rest
 var pa=(a)=>{g('/pet?a='+a).then(load)}
 var addcd=()=>{if(!cdd.value)return;g('/cdadd?d='+cdd.value+'&l='+encodeURIComponent(cdl.value)).then(()=>{cdl.value='';load()})}
-setInterval(()=>{if(waiting)fetch('/last').then(x=>x.json()).then(j=>{if(!j.busy&&!j.listening){r.textContent=(j.heard?'You: '+j.heard+'\n':'')+'Cheo: '+j.reply;err.textContent=j.err;waiting=0;load()}})},700);
 var load=()=>{
-fetch('/net').then(x=>x.json()).then(j=>{net.textContent=j.os+' v'+j.ver+' · '+j.board+' · '+(j.ssid||'no Wi-Fi')+' · '+j.ip+' · iPhone '+(j.ble?'connected':'not connected')+' · camera '+(j.cam?'on':'off');
-vol.value=j.vol;if(j.err&&!waiting)err.textContent=j.err;lv.textContent='level '+j.lv+' · '+j.xp+' XP';
+fetch('/net').then(x=>x.json()).then(j=>{ver.textContent=j.os+' v'+j.ver;
+net.textContent=(j.home?'Wi-Fi: '+j.ssid+' ('+j.ip+')':'no home Wi-Fi')+' · his Wi-Fi: '+j.apn+' (192.168.4.1, '+j.apc+' joined)';
+wifiinfo.textContent=(j.home?'Home Wi-Fi: '+j.ssid+' · '+j.ip+' · cheo.local':'Not on home Wi-Fi (talking needs it)')+'. His own Wi-Fi: '+j.apn+' → 192.168.4.1';
+vol.value=j.vol;if(j.err&&!waiting)err.textContent=j.err;lv.textContent=' level '+j.lv+' · '+j.xp+' XP';
 pet.innerHTML=j.pon?bar('Food',j.food)+bar('Fun',j.fun)+bar('Energy',j.en):'<small>pet mode is off</small>';pt.textContent=j.pon?'Turn pet mode off':'Turn pet mode on';
-wk.textContent=j.wake?(j.wakeon?'listening':'off'):'not trained yet';wo.checked=j.wakeon;eye.value=j.eye;nt.checked=j.night;best.textContent=j.best?'best: '+j.best+' ms':'';callc.style.display=j.call?'block':'none'});
+wk.textContent=j.wake?(j.wakeon?' listening':' off'):' not trained yet';wo.checked=j.wakeon;eye.value=j.eye;nt.checked=j.night;best.textContent=j.best?'best: '+j.best+' ms':'';callc.style.display=j.call?'block':'none'});
+fetch('/motion').then(x=>x.json()).then(m=>{sfl.checked=m.sflip==1;idl.checked=m.idle==1});
 fetch('/rems').then(x=>x.json()).then(a=>{rems.innerHTML=a.length?a.map((t,i)=>`<div class=row><span>${esc(t)}</span><button onclick="g('/delrem?i=${i}').then(load)">✕</button></div>`).join(''):'<small>none</small>'});
 fetch('/cds').then(x=>x.json()).then(a=>{cds.innerHTML=a.length?a.map((c,i)=>`<div class=row><span>${esc(c.l)}</span><span>${c.d==0?'TODAY!':c.d+(c.d==1?' day':' days')} <button onclick="g('/cddel?i=${i}').then(load)">✕</button></span></div>`).join(''):'<small>none yet</small>'});
 fetch('/memory').then(x=>x.text()).then(t=>{let l=t.split('\n').filter(x=>x);mem.innerHTML=l.length?l.map(x=>'<div class=row>'+esc(x)+'</div>').join(''):'<small>nothing yet</small>'})}
@@ -4105,60 +4191,46 @@ load();setInterval(load,5000);
 </script></body></html>)HTML";
 
 const char SETTINGS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>CDBos settings</title>
-<style>body{font-family:-apple-system,sans-serif;background:#0b1020;color:#dfe8ff;margin:0 auto;padding:14px;max-width:520px}
-h1{margin:4px 0 2px;color:#3cf}.c{background:#151c33;border-radius:14px;padding:12px;margin:10px 0}
-button{background:#1d2a4a;color:#cff;border:0;border-radius:10px;padding:8px 11px;margin:3px;font-size:15px}
-button.b{background:#08c;color:#fff}input{background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;padding:8px;font-size:16px;width:90%;margin:3px 0}
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Cheo settings</title>
+<style>*{box-sizing:border-box}body{font-family:-apple-system,system-ui,sans-serif;background:#0b1020;color:#dfe8ff;margin:0 auto;padding:12px;max-width:560px}
+h1{margin:4px 0 2px;color:#3cf;font-size:22px}.c{background:#151c33;border-radius:14px;padding:12px;margin:10px 0}.c b.t{display:block;margin-bottom:6px;font-size:16px}
+button{background:#1d2a4a;color:#cff;border:0;border-radius:10px;padding:9px 12px;margin:3px 2px;font-size:15px}
+button.b{background:#08c;color:#fff}input{background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;padding:8px;font-size:16px;width:100%;margin:3px 0}
 small{color:#89a}a{color:#3cf}.row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #223}
 .n{cursor:pointer}</style></head><body>
-<h1>CDBos settings</h1><small>Cheo v<span id=ver></span> · <span id=cur></span></small>
-<div class=c><b>Saved Wi-Fi</b> <small>(up to 10)</small><div id=saved></div>
-<small>Cheo connects to the strongest saved network he can see, so you only type each password once.</small></div>
-<div class=c><b>Add Wi-Fi</b><br><button onclick=scan()>Find nearby Wi-Fi</button><div id=found></div>
+<a href=/>&larr; Back to Cheo</a>
+<h1>Settings</h1><small>Cheo v<span id=ver></span> · <span id=cur></span></small>
+<div class=c><b class=t>Cheo's own Wi-Fi</b><small>Always on. Join it from your phone or Mac, then open <b>192.168.4.1</b>. Works even with no home Wi-Fi (but talking to him needs the internet).</small>
+<input id=an placeholder="Name"><input id=ap type=password placeholder="New password (8+ characters, blank = keep)">
+<button class=b onclick=saveAp()>Save</button></div>
+<div class=c><b class=t>Home Wi-Fi</b> <small>(up to 10 saved; he joins the strongest one he can see)</small><div id=saved></div>
+<button onclick=scan()>Find nearby Wi-Fi</button><div id=found></div>
 <input id=ss placeholder="Network name"><input id=pw type=password placeholder="Password (blank if none)">
 <button class=b onclick=add()>Save network</button><div id=msg></div></div>
-<div class=c><b>iPhone hotspot</b> <small>(backup when nothing else works)</small><input id=hs placeholder="Hotspot name"><input id=hp type=password placeholder="Password (blank = keep)">
-<b>Groq key</b><input id=gk type=password placeholder="Groq key">
-<b>Edge Impulse API key</b> <small>(for teaching "Hey Cheo")</small><input id=ek type=password placeholder="ei_..."><button class=b onclick=save()>Save</button></div>
-<div class=c><b>Neck, arms + screen</b> <small id=armhw></small>
-<div class=row><span>Neck center</span><span><button onclick="nt(-5)">&#9664;&#9664;</button><button onclick="nt(-1)">&#9664;</button> <b id=ntv>0</b> <button onclick="nt(1)">&#9654;</button><button onclick="nt(5)">&#9654;&#9654;</button></span></div>
-<small>Tap until his face points straight ahead. Saved right away.</small>
-<div class=row><span>Left arm down</span><span><button onclick="at('atl',-2)">&#8722;</button> <b id=atlv>0</b> <button onclick="at('atl',2)">+</button></span></div>
-<div class=row><span>Right arm down</span><span><button onclick="at('atr',-2)">&#8722;</button> <b id=atrv>0</b> <button onclick="at('atr',2)">+</button></span></div>
-<small>Tap until each arm hangs straight down.</small>
-<div class=row><span>Arms on</span><input type=checkbox id=armon style="width:auto" onchange="mset('arms',armon.checked?1:0)"></div>
-<div class=row><span>Little idle moves</span><input type=checkbox id=idl style="width:auto" onchange="mset('idle',idl.checked?1:0)"></div>
-<div class=row><span>Flip screen</span><input type=checkbox id=sfl style="width:auto" onchange="mset('sflip',sfl.checked?1:0)"></div>
-<button onclick="mset('adir',-M.adir)">Arms go the wrong way</button><button onclick="mset('ndir',-M.ndir)">Left/right swapped</button><br>
-<button onclick="g('/move?do=wave')">Wave</button><button onclick="g('/move?do=cheer')">Cheer</button><button onclick="g('/move?do=hug')">Hug</button>
-<button onclick="g('/move?do=point')">Point</button><button onclick="g('/move?do=shake')">Shake head</button><button onclick="g('/move?do=around')">Look around</button><button onclick="g('/move?do=stop')">Stop</button></div>
-<div class=c><b>Memory backup</b> <small>(copy this before moving Cheo to a new board, paste it back after)</small>
-<textarea id=bk rows=5 style="width:95%;background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;font-size:14px"></textarea>
+<div class=c><b class=t>iPhone hotspot</b> <small>(backup when no saved Wi-Fi is around)</small><input id=hs placeholder="Hotspot name"><input id=hp type=password placeholder="Password (blank = keep)">
+<button class=b onclick=save()>Save</button></div>
+<div class=c><b class=t>Keys</b><small>Groq key (for talking)</small><input id=gk type=password placeholder="Groq key">
+<small>Edge Impulse API key (for teaching "Hey Cheo")</small><input id=ek type=password placeholder="ei_..."><button class=b onclick=save()>Save</button></div>
+<div class=c><b class=t>Memory backup</b><small>Copy this before moving Cheo to a new board, paste it back after.</small>
+<textarea id=bk rows=5 style="width:100%;background:#0b1020;color:#fff;border:1px solid #345;border-radius:8px;font-size:14px"></textarea>
 <button onclick="post('/restore',{m:bk.value}).then(t=>alert(t))">Restore memory</button></div>
 <div class=c><button onclick="g('/update').then(()=>alert('Checking GitHub...'))">Check for updates</button>
-<button onclick="if(confirm('Restart Cheo?'))g('/reboot')">Restart</button> <a href=/>Back</a></div>
+<button onclick="if(confirm('Restart Cheo?'))g('/reboot')">Restart</button></div>
 <script>
 var g=(u)=>{return fetch(u).then(r=>r.text())}
 var post=(u,d)=>{return fetch(u,{method:'POST',body:new URLSearchParams(d)}).then(r=>r.text())}
 var esc=(s)=>{return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 var bars=(r)=>{return r>-55?'▂▄▆█':r>-67?'▂▄▆':r>-78?'▂▄':'▂'}
 fetch('/memory').then(r=>r.text()).then(t=>{bk.value=t});
-var load=()=>{fetch('/wifi').then(r=>r.json()).then(j=>{ver.textContent=j.ver;cur.textContent=j.cur?'on '+j.cur:'not connected';hs.value=j.hs;
+var load=()=>{fetch('/wifi').then(r=>r.json()).then(j=>{ver.textContent=j.ver;cur.textContent=j.cur?'on '+j.cur:'not on home Wi-Fi';hs.value=j.hs;an.value=j.apn;
 gk.placeholder=j.key?'saved ✓ (blank keeps it)':'paste your Groq key';ek.placeholder=j.ei?'saved ✓ (blank keeps it)':'ei_...';
 saved.innerHTML=j.nets.length?j.nets.map((n,i)=>`<div class=row><span>${esc(n)}${n==j.cur?' ✓':''}</span><button onclick="g('/delwifi?i=${i}').then(load)">✕</button></div>`).join(''):'<small>none saved yet</small>'})}
 var pick=(el)=>{ss.value=el.dataset.s;pw.value='';pw.focus()}
-var scan=()=>{found.innerHTML='<small>searching...</small>';var p=()=>{fetch('/scan').then(r=>r.json()).then(j=>{if(j.busy)return setTimeout(p,1200);
-found.innerHTML=j.list.length?j.list.map(n=>`<div class="row n" data-s="${esc(n.s)}" onclick="pick(this)"><span>${esc(n.s)}${n.k?' <small>(saved)</small>':''}</span><small>${n.lock?'🔒':'open'} ${bars(n.r)}</small></div>`).join(''):'<small>nothing found</small>'})};p()}
+var scan=()=>{found.innerHTML='<small>searching... (if you are on his own Wi-Fi your phone may drop for a moment)</small>';var p=()=>{fetch('/scan').then(r=>r.json()).then(j=>{if(j.busy)return setTimeout(p,1200);
+found.innerHTML=j.list.length?j.list.map(n=>`<div class="row n" data-s="${esc(n.s)}" onclick="pick(this)"><span>${esc(n.s)}${n.k?' <small>(saved)</small>':''}</span><small>${n.lock?'🔒':'open'} ${bars(n.r)}</small></div>`).join(''):'<small>nothing found</small>'}).catch(()=>setTimeout(p,1500))};p()}
 var add=()=>{if(!ss.value)return;msg.textContent='saving...';post('/addwifi',{s:ss.value,p:pw.value}).then(t=>{msg.textContent=t;pw.value='';load()})}
 var save=()=>{post('/save',{hs:hs.value,hp:hp.value,gk:gk.value,ek:ek.value}).then(t=>{alert(t);hp.value='';gk.value='';ek.value='';load()})}
-var M={};
-var mshow=(j)=>{M=j;ntv.textContent=j.ntrim;atlv.textContent=j.atl;atrv.textContent=j.atr;armon.checked=j.arms==1;idl.checked=j.idle==1;sfl.checked=j.sflip==1;
-armhw.textContent=j.pca?'(arms on PCA9685 ch 10 + 11)':'(arms on pins 40 + 41)'}
-var mset=(k,v)=>{fetch('/motion?'+k+'='+v).then(r=>r.json()).then(mshow)}
-var nt=(d)=>{mset('ntrim',(M.ntrim||0)+d)}
-var at=(k,d)=>{mset(k,(M[k]||0)+d)}
-fetch('/motion').then(r=>r.json()).then(mshow);
+var saveAp=()=>{if(ap.value&&ap.value.length<8){alert('Password needs 8+ characters');return}post('/save',{hs:hs.value,an:an.value,ap:ap.value}).then(t=>{alert(t);ap.value=''})}
 load();
 </script></body></html>)HTML";
 const char TRAIN_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset=utf-8>
@@ -4235,7 +4307,7 @@ void handleScan() {
 }
 
 void setupWeb() {
-  server.on("/", []() { lastWebHit = millis(); if (apMode) { server.sendHeader("Location", "/settings"); server.send(302, "text/plain", ""); return; } server.send_P(200, "text/html", PAGE); });
+  server.on("/", []() { lastWebHit = millis(); if (apMode && netCount == 0 && hsSsid.length() == 0) { server.sendHeader("Location", "/settings"); server.send(302, "text/plain", ""); return; } server.send_P(200, "text/html", PAGE); });
   server.on("/settings", []() { lastWebHit = millis(); server.send_P(200, "text/html", SETTINGS_PAGE); });
   server.on("/ask", []() {
     lastHeard = "";
@@ -4313,6 +4385,9 @@ void setupWeb() {
     d["wake"] = (bool)HAS_WAKE;
     d["wakeon"] = wakeOn;
     d["build"] = FW_BUILD;
+    d["apn"] = apName;
+    d["apc"] = WiFi.softAPgetStationNum();
+    d["home"] = WiFi.status() == WL_CONNECTED;
     String o;
     serializeJson(d, o);
     server.send(200, "application/json", o);
@@ -4478,6 +4553,7 @@ void setupWeb() {
     d["ver"] = FW_VERSION;
     d["cur"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("");
     d["hs"] = hsSsid;
+    d["apn"] = apName;
     d["key"] = groqKey.length() > 10;
     d["ei"] = eiKey.length() > 10;
     JsonArray a = d["nets"].to<JsonArray>();
@@ -4512,18 +4588,13 @@ void setupWeb() {
     if (server.hasArg("l") || server.hasArg("r")) { manualArmL = server.arg("l").toFloat(); manualArmR = server.arg("r").toFloat(); manualArmUntil = millis() + 15000; }
     server.send(200, "text/plain", "ok");
   });
-  server.on("/legs", []() {                  // /legs?do=walk|back|stop|stand|sit|crouch|center|on|off   /legs?j=2&deg=30
-    String d = server.arg("do");
-    if (server.hasArg("trim")) { server.send(200, "text/plain", legsNudge(server.arg("trim").toInt(), server.arg("d").toInt())); return; }
-    if (server.hasArg("raw")) { server.send(200, "text/plain", legsRaw(server.arg("raw").toInt(), server.arg("ang").toFloat())); return; }
-    if (d == "walk") legsWalk(1); else if (d == "back") legsWalk(-1); else if (d == "stop") legsWalk(0);
-    else if (d == "stand") legsStand(); else if (d == "sit") legsSit(); else if (d == "crouch") legsCrouch();
-    else if (d == "off") legsSetOn(false); else if (d == "on") legsSetOn(true);
-    else if (d == "trimreset") legsTrimReset();
-    else if (d == "center") { legsStand(); legsSetJoint(2, 45); legsSetJoint(7, 45); }   // every servo at 90 deg, knees bent 45 (for fitting the horns)
-    if (server.hasArg("j")) legsSetJoint(server.arg("j").toInt(), server.arg("deg").toFloat());
-    server.send(200, "text/plain", legsAvailable() ? "ok" : "no legs (needs the S3 + PCA9685)");
+  server.on("/legs", []() {                  // /legs?c=walk | left | gait trot | trim 4 2.5 | state ...   (old: /legs?do=walk)
+    String c = server.hasArg("c") ? server.arg("c") : server.arg("do");
+    if (c == "on") c = "stand";
+    String r = legsCmd(c);
+    server.send(200, c == "state" ? "application/json" : "text/plain", r);
   });
+  server.on("/spider", []() { server.sendHeader("Location", "/#move"); server.send(302, "text/plain", ""); });   // old link
   server.on("/motion", []() {                // read + change the motion settings
     if (server.hasArg("ntrim")) { neckTrim = constrain(server.arg("ntrim").toInt(), -60, 60); prefs.putChar("ntrim", neckTrim); manualNeck = PAN_CENTER; manualNeckUntil = millis() + 8000; }
     if (server.hasArg("ndir")) { neckDir = server.arg("ndir").toInt() < 0 ? -1 : 1; prefs.putChar("ndir", neckDir); }
@@ -4549,13 +4620,19 @@ void setupWeb() {
     String ek = server.arg("ek");
     ek.trim();
     if (ek.length()) { eiKey = ek; prefs.putString("ei", eiKey); }
-    server.send(200, "text/plain", "Saved!");
-    if (apMode) restartAt = millis() + 1500;
+    String an = server.arg("an"), ap = server.arg("ap");   // v18: his own Wi-Fi name / password
+    an.trim();
+    bool apChanged = false;
+    if (an.length() && an != apName) { apName = an; prefs.putString("apname", apName); apChanged = true; }
+    if (ap.length() >= 8 && ap != apPass) { apPass = ap; prefs.putString("appass", apPass); apChanged = true; }
+    if (ap.length() && ap.length() < 8) { server.send(200, "text/plain", "Cheo's Wi-Fi password needs 8+ characters (not saved)"); return; }
+    server.send(200, "text/plain", apChanged ? "Saved! Cheo restarts. Join his Wi-Fi again with the new name/password." : "Saved!");
+    if (apMode || apChanged) restartAt = millis() + 1500;
   });
 
   // phones look for these to detect a sign-in page; send them to Settings
   server.onNotFound([]() {
-    if (apMode) { server.sendHeader("Location", "http://192.168.4.1/settings"); server.send(302, "text/plain", ""); }
+    if (apMode) { server.sendHeader("Location", "http://192.168.4.1/"); server.send(302, "text/plain", ""); }
     else server.send(404, "text/plain", "not found");
   });
   server.begin();
@@ -4657,6 +4734,9 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.setHostname("cheo");
+  apName = prefs.getString("apname", SETUP_AP_NAME);
+  apPass = prefs.getString("appass", SETUP_AP_PASS);
+  ownApStart();                                              // v18: his own Wi-Fi is always there
   bool ok = connectWiFi(true);
   setupWeb();
   if (ok) onWifiConnected();
