@@ -45,7 +45,7 @@
 // =====================================================================
 //  SETTINGS
 // =====================================================================
-#define FW_VERSION 18                      // bump this every GitHub release
+#define FW_VERSION 19                      // bump this every GitHub release
 #define OS_NAME "CDBos"
 #if __has_include("build_num.h")
 #include "build_num.h"                     // GitHub writes this when it builds the firmware
@@ -136,6 +136,8 @@ const uint32_t HOLD_TIME = 20000, TRANS_MS = 520;
 #define SCREEN_ROTATION 1
 #define HAS_ARMS 1       // v16: arm servos: PCA9685 (SDA 17, SCL 18) channels 10/11, or straight to pins 40/41
 #define BODY_SPIDER 1    // v18: Cheo is a 4-legged spider: PCA9685 ch 0-11 = legs (legs_walk.h), no arms or neck
+#define BAT_PIN  9       // v19: battery gauge: battery + (after the switch) -> 100k -> GPIO 9 -> 10k -> GND
+#define BAT_RATIO 11.0f  // (100k + 10k) / 10k
 #define I2C_SDA  17
 #define I2C_SCL  18
 #define ARM_L_PIN 40
@@ -146,6 +148,8 @@ const uint32_t HOLD_TIME = 20000, TRANS_MS = 520;
 #define HAS_MIC  0
 #define HAS_ARMS 0
 #define BODY_SPIDER 0
+#define BAT_PIN  -1
+#define BAT_RATIO 1.0f
 #define TFT_SCLK 6
 #define TFT_MOSI 7
 #define TFT_CS   18
@@ -202,6 +206,9 @@ bool armsOn = true, idleMoves = true, screenFlip = true;
 float manualNeck = -1; uint32_t manualNeckUntil = 0;
 float manualArmL = -1, manualArmR = -1; uint32_t manualArmUntil = 0;
 bool pcaFound = false;
+float batV = 0;                            // v19: battery voltage (2 x 18650 in series: 8.4 V full, 6.6 V empty)
+int batPct = -1;                           // -1 = no gauge wired
+bool batLow = false, batCrit = false;      // low: warn. critical: he sits down and won't walk
 void gesture(Gest g, uint32_t ms = 0);
 
 enum IdleAnim { IA_NONE, IA_LOOK, IA_YAWN, IA_HUM, IA_SIGH, IA_SNEEZE, IA_EAT };
@@ -1859,6 +1866,11 @@ bool localCommands(String q, String& reply, Mood& m) {
   String l = q;
   l.toLowerCase();
   l.trim();
+  if (l.indexOf("battery") >= 0 && (l.indexOf("how") >= 0 || l.indexOf("what") >= 0 || l == "battery" || l.indexOf("level") >= 0)) {
+    if (batPct < 0) { reply = "I don't have a battery gauge wired up yet."; m = CONFUSED; }
+    else { reply = "My battery is at " + String(batPct) + " percent."; m = batPct < 20 ? SAD : batPct > 70 ? HAPPY : NORMAL; }
+    return true;
+  }
   if (l == "stop" || l == "stop it" || l == "be quiet" || l == "stop singing" || l == "stop dancing") {
     if (songPlaying) songStop = true;
     songQN = 0;
@@ -2488,6 +2500,42 @@ void armsBegin() {}
 void armsLoop() {}
 #endif
 #include "legs_walk.h"
+
+// =====================================================================
+//  BATTERY GAUGE (v19)   battery + -> 100k -> GPIO 9 -> 10k -> GND
+// =====================================================================
+int batPercentFromCell(float c) {          // li-ion cell voltage -> % (resting)
+  const float v[] = {3.30f, 3.45f, 3.60f, 3.70f, 3.75f, 3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+  const int   p[] = {0,     5,     12,    25,    40,    50,    65,    80,    92,    100};
+  if (c <= v[0]) return 0;
+  for (int i = 1; i < 10; i++) if (c <= v[i]) return p[i - 1] + (int)((c - v[i - 1]) / (v[i] - v[i - 1]) * (p[i] - p[i - 1]));
+  return 100;
+}
+void batteryLoop() {
+#if BAT_PIN >= 0
+  static uint32_t last = 0, lowSince = 0, critSince = 0;
+  static bool warned = false;
+  uint32_t now = millis();
+  if (now - last < 1000) return;
+  last = now;
+  uint32_t mv = 0;
+  for (int i = 0; i < 16; i++) mv += analogReadMilliVolts(BAT_PIN);
+  float v = mv / 16.0f / 1000.0f * BAT_RATIO;
+  if (v < 3.0f) { batPct = -1; batV = 0; return; }           // nothing wired to GPIO 9
+  batV = batV < 1 ? v : batV * 0.9f + v * 0.1f;               // smooth (servos make it jump)
+  int p = batPercentFromCell(batV / 2);
+  if (legsIsWalking()) p = min(100, p + 8);                   // walking pulls the voltage down a bit: don't panic
+  batPct = p;
+  // low / critical only after it stays low for a while
+  if (batPct <= 15) { if (!lowSince) lowSince = now; } else { lowSince = 0; if (batPct >= 25) warned = false; }
+  if (batPct <= 5) { if (!critSince) critSince = now; } else critSince = 0;
+  batLow = lowSince && now - lowSince > 20000;
+  bool crit = critSince && now - critSince > 20000;
+  if (batLow && !warned) { warned = true; speak("My battery is getting low. Please charge me soon!", SAD); }
+  if (crit && !batCrit) { legsSit(); speak("My battery is almost empty. I'm sitting down to save power.", SLEEPY); }
+  batCrit = crit;
+#endif
+}
 
 // neck: gestures, idle glances, a little sway while talking (face tracking still wins when the camera sends faces)
 float neckTarget(float target, uint32_t now) {
@@ -4134,6 +4182,7 @@ Rock paper scissors <button onclick="g('/game?rps=0')">&#9994;</button><button o
 <div class=row><span>Eye color</span><select id=eye onchange="g('/eyes?c='+this.value)"></select></div>
 <div class=row><span>Night mode <small>(dim + quiet, 10 PM - 7 AM)</small></span><input type=checkbox id=nt onchange="g('/night?on='+(this.checked?1:0))"></div>
 <div class=row><span>Flip screen</span><input type=checkbox id=sfl onchange="fetch('/motion?sflip='+(this.checked?1:0))"></div>
+<div class=row><span>Battery</span><b id=batt>-</b></div>
 <div class=row><span>Little idle moves</span><input type=checkbox id=idl onchange="fetch('/motion?idle='+(this.checked?1:0))"></div></div>
 <div class=c><b class=t>Wi-Fi</b><small id=wifiinfo></small><br><a href=/settings>Wi-Fi networks, his own Wi-Fi, keys &amp; backup &rarr;</a></div>
 <div class=c><button onclick="g('/update').then(()=>alert('Cheo is checking GitHub for updates'))">Check for updates</button><button onclick="if(confirm('Restart Cheo?'))g('/reboot')">Restart</button></div>
@@ -4178,8 +4227,9 @@ var pa=(a)=>{g('/pet?a='+a).then(load)}
 var addcd=()=>{if(!cdd.value)return;g('/cdadd?d='+cdd.value+'&l='+encodeURIComponent(cdl.value)).then(()=>{cdl.value='';load()})}
 var load=()=>{
 fetch('/net').then(x=>x.json()).then(j=>{ver.textContent=j.os+' v'+j.ver;
-net.textContent=(j.home?'Wi-Fi: '+j.ssid+' ('+j.ip+')':'no home Wi-Fi')+' · his Wi-Fi: '+j.apn+' (192.168.4.1, '+j.apc+' joined)';
+net.textContent=(j.bat>=0?'\u{1F50B} '+j.bat+'% ('+j.batv+' V) · ':'')+(j.home?'Wi-Fi: '+j.ssid+' ('+j.ip+')':'no home Wi-Fi')+' · his Wi-Fi: '+j.apn+' (192.168.4.1, '+j.apc+' joined)';
 wifiinfo.textContent=(j.home?'Home Wi-Fi: '+j.ssid+' · '+j.ip+' · cheo.local':'Not on home Wi-Fi (talking needs it)')+'. His own Wi-Fi: '+j.apn+' → 192.168.4.1';
+batt.textContent=j.bat>=0?j.bat+'% · '+j.batv+' V'+(j.bat<=15?' - charge me!':''):'no gauge (100k + 10k to GPIO 9)';
 vol.value=j.vol;if(j.err&&!waiting)err.textContent=j.err;lv.textContent=' level '+j.lv+' · '+j.xp+' XP';
 pet.innerHTML=j.pon?bar('Food',j.food)+bar('Fun',j.fun)+bar('Energy',j.en):'<small>pet mode is off</small>';pt.textContent=j.pon?'Turn pet mode off':'Turn pet mode on';
 wk.textContent=j.wake?(j.wakeon?' listening':' off'):' not trained yet';wo.checked=j.wakeon;eye.value=j.eye;nt.checked=j.night;best.textContent=j.best?'best: '+j.best+' ms':'';callc.style.display=j.call?'block':'none'});
@@ -4388,6 +4438,8 @@ void setupWeb() {
     d["apn"] = apName;
     d["apc"] = WiFi.softAPgetStationNum();
     d["home"] = WiFi.status() == WL_CONNECTED;
+    d["bat"] = batPct;
+    d["batv"] = (int)(batV * 100) / 100.0;
     String o;
     serializeJson(d, o);
     server.send(200, "application/json", o);
@@ -4760,6 +4812,7 @@ void loop() {
   armsLoop();
   legsUpdate();
   legsSerial();
+  batteryLoop();
   buttonLoop();
   checkReminders();
   studyLoop();
