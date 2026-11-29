@@ -45,6 +45,7 @@ static float spHeat = 0;                // estimated servo heat (seconds of work
 static bool  spResting = false;
 static uint32_t spLastCmd = 0;
 static int spTestCh = -1; static uint32_t spTestStart = 0;
+static bool spStoodUp = false;          // v18.1: only auto-sit after YOU stood him up (not right after boot)
 static const float SP_HEAT_MAX = 180, SP_HEAT_OK = 63;
 bool legsOn = true;
 static Preferences spPrefs;
@@ -120,7 +121,7 @@ void legsStand() {
   float p[12]; spStandPose(p);
   spWalkReq = spSitReq = false; spMoveUntil = 0;
   spHoldPose(p, spSitting ? 60 : 120);
-  spSitting = false;
+  spSitting = false; spStoodUp = true;
 }
 void legsSit() {
   if (!pcaFound) return;
@@ -128,7 +129,7 @@ void legsSit() {
   float p[12]; spSitPose(p);
   spWalkReq = false; spMoveUntil = 0;
   spHoldPose(p, 40);
-  spSitReq = true;                                          // goes limp once he's down
+  spSitReq = true; spStoodUp = false;                       // goes limp once he's down
 }
 void legsCrouch() { legsSit(); }
 void legsSetOn(bool on) {
@@ -149,6 +150,7 @@ static void spStartMove(float x, float turn, float deg, uint32_t ms) {
   if (spResting) return;
   spMoveX = x; spTurnDir = turn; spTurnDeg = deg;
   spMoveUntil = ms ? millis() + ms : 0;
+  spStoodUp = true;
   if (spMode != SP_WALK) {                                  // stand first, then start walking from zero
     float p[12]; spStandPose(p);
     spHoldPose(p, spSitting ? 60 : 120);
@@ -225,7 +227,7 @@ void legsUpdate() {                                         // call every loop()
   if (now - last < 20) return;
   float dt = (now - last) / 1000.0f;
   last = now;
-  if (dt > 0.2f) dt = 0.02f;
+  if (dt > 0.1f) dt = 0.1f;                                 // v18.1: a slow loop (talking, drawing) slows him a bit instead of almost stopping him
 
   // heat guard: work warms the servos up, resting limp cools them down
   if (spMode == SP_WALK) spHeat += dt * (spGait ? (spCycle < 0.95f ? 3.0f : 1.5f) : 1.0f);
@@ -234,7 +236,7 @@ void legsUpdate() {                                         // call every loop()
   spHeat = constrain(spHeat, 0.0f, SP_HEAT_MAX);
   if (!spResting && spHeat >= SP_HEAT_MAX) { spResting = true; Serial.println("Legs too warm: sitting down to cool"); legsSit(); }
   if (spResting && spHeat <= SP_HEAT_OK) { spResting = false; Serial.println("Legs cooled down"); }
-  if (spMode == SP_HOLD && !spWalkReq && !spSitReq && now - spLastCmd > 60000) legsSit();   // idle a minute: sit and rest
+  if (spMode == SP_HOLD && spStoodUp && !spWalkReq && !spSitReq && (int32_t)(now - spLastCmd) > 60000) legsSit();   // stood still a minute: sit and rest
 
   if (spMoveUntil && (int32_t)(now - spMoveUntil) >= 0) spStop();
   if (spMode == SP_LIMP || !legsOn) return;
